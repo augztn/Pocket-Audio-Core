@@ -1,48 +1,42 @@
-# Pocket Player
+# Pocket Audio Core (PAC)
 
-Pocket Player is a cross-platform local music player built with Flutter and the PAC audio engine.
+Pocket Audio Core (PAC) is a reusable, native audio-engine project. It is not a music player or end-user application.
 
-## First-build platform targets
-
-- Android
-- iOS
-- Windows
-- macOS
-- Linux
-
-These are build targets, not a claim that playback is already validated on every platform. A platform is playback-ready only after its native output backend, lifecycle handling, and device tests are implemented and verified.
+PAC is designed to provide the audio-processing foundation for applications such as PocketLink. Its scope is decoding, audio-format handling, PCM and DSD processing, DSP, resampling, and stable engine interfaces. Platform-specific output integrations are kept separate from the portable core wherever practical.
 
 ## Architecture
 
-- **Flutter / Dart** — application UI, navigation, library, playlists, queue, settings, and presentation state.
-- **PAC / Rust** — audio decoding, PCM contracts and conversion, DSP primitives, resampling, and output-format planning.
-- **Native output adapters** — platform-owned device lifecycle and scheduling:
-  - Android: Kotlin / JNI / AudioTrack
-  - iOS: Swift / Core Audio
-  - Windows: WASAPI
-  - macOS: Core Audio
-  - Linux: PipeWire, with ALSA fallback where supported
+- **PAC / Rust** — audio decoding, source handling, PCM conversion, DSD/DoP processing, DSP, resampling, and engine/session contracts.
+- **Platform adapters** — device APIs, native audio scheduling, device lifecycle, and platform-specific transport.
+- **Host applications** — user interface, library management, playlists, queue policy, playback presentation, and application lifecycle.
 
-The application owns queue and playback presentation state. PAC is an audio engine, not a second queue authority. PCM processing stays on native workers; audio buffers do not travel through Flutter method channels.
+Audio buffers should remain on native processing and output paths. They should not be routed through Flutter/Dart method channels for real-time playback.
 
 ## Repository layout
 
-- `apps/pocket_player` — Flutter application source.
-- `engine/pac/rust` — PAC Rust engine, separated from PocketLink with provenance and notices retained.
-- `docs` — architecture, platform support, and provenance records.
+- `engine/pac/rust` — PAC Rust engine crate.
+- `docs` — architecture, integration contracts, support status, and provenance.
+- `apps` — application experiments and scaffolding; not part of the PAC engine API.
 
-## Getting started
-
-See [apps/pocket_player/README.md](apps/pocket_player/README.md) for Flutter setup and platform runner generation.
+The presence of an application scaffold does not make this repository a player project. PAC remains independently consumable by host applications.
 
 ## Project status
 
-This is the initial application and engine scaffold. Android is the first native playback integration target because the existing PAC production output path is Android-specific. Other platforms require separate output adapters; shared Rust decoding alone does not provide audio playback.
+PAC is under active stabilization. The current implementation and its platform integrations must be evaluated separately:
+
+- Decoder support does not by itself guarantee gapless playback, real-time safety, or format-perfect output.
+- PCM output through a platform API does not establish bit-perfect delivery to a physical DAC.
+- DoP transport is not native DSD output.
+- Native DSD, direct USB audio, device-specific behavior, and bit-perfect claims require explicit implementation evidence and hardware validation.
+
+Platform support should be described as validated only when its output backend, lifecycle behavior, and device tests have been implemented and verified.
+
+## Integration
+
+Host applications should consume PAC through a versioned Rust/native interface and platform adapter. Application-specific queue policy and presentation state remain outside PAC.
+
+PocketLink is an integration consumer. Its application repository may contain integration adapters and historical PAC development copies, but the canonical PAC engine source belongs here.
 
 ## License
 
-Pocket Player and PAC-derived code are distributed under **GPL-3.0-only**, subject to third-party licenses listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). See [LICENSE](LICENSE).
-
-## Design references
-
-The interface uses original Pocket Player components and assets. Mochy Music and Retro Music Player are visual references only; their source code, assets, icons, and branding are not copied into this project.
+PAC is distributed under **GPL-3.0-only**, subject to third-party licenses and notices listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). See [LICENSE](LICENSE).
