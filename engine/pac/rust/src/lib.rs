@@ -9,6 +9,7 @@
 pub mod aiff;
 pub mod ape_source;
 pub mod decoder;
+pub mod dsp;
 pub mod dop;
 pub mod dop_source;
 pub mod dsd_container;
@@ -22,10 +23,12 @@ pub mod format;
 pub mod jni_bridge;
 pub mod pcm_convert;
 pub mod pipeline;
+pub mod replay_gain;
 pub mod resampler;
 pub mod session;
 pub mod source;
 pub mod symphonia_source;
+pub mod true_peak;
 pub mod wav;
 pub mod wavpack_source;
 
