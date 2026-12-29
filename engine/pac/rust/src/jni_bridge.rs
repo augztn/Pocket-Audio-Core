@@ -5,6 +5,7 @@
 
 use crate::ape_source::ApePcmSource;
 use crate::decoder::{open_audio_reader, AudioSource};
+use crate::dsp::DspSettings;
 use crate::dop_source::DopPcmSource;
 use crate::dsd_pcm::{DsdPcmBuffer, DsdPcmConfig};
 use crate::dsdiff_pcm::DsdiffPcmReader;
@@ -17,9 +18,11 @@ use crate::pipeline::PcmProcessingPipeline;
 use crate::source::{PcmSource, PcmSourceError};
 use crate::wavpack_source::WavpackPcmSource;
 use crate::{ChannelLayout, PcmFormat, SampleEncoding};
+use jni::errors::ThrowRuntimeExAndDefault;
 use jni::objects::{JByteBuffer, JObject, JString};
+use jni::strings::JNIString;
 use jni::sys::{jboolean, jint, jlong};
-use jni::JNIEnv;
+use jni::{jni_str, Env, EnvUnowned};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::FromRawFd;
@@ -505,17 +508,47 @@ fn open_dop_decoder<R: MediaSource + 'static>(mut reader: R) -> Result<DecoderSo
     }
 }
 
+fn effective_dsp_settings(
+    settings: Option<DspSettings>,
+    replay_gain_db: Option<f64>,
+) -> Option<DspSettings> {
+    match (settings, replay_gain_db) {
+        (Some(settings), Some(gain_db)) => {
+            let mut settings = settings;
+            settings.preamp_db =
+                (settings.preamp_db + gain_db.clamp(-18.0, 12.0)).clamp(-18.0, 18.0);
+            settings.limiter_enabled |= gain_db > 0.0;
+            Some(settings)
+        }
+        (Some(settings), None) => Some(settings),
+        (None, Some(gain_db)) if gain_db.abs() > f64::EPSILON => Some(DspSettings {
+            enabled: true,
+            preamp_db: gain_db.clamp(-18.0, 12.0),
+            limiter_enabled: gain_db > 0.0,
+            ..DspSettings::default()
+        }),
+        (None, _) => None,
+    }
+}
+
 struct DecoderHandle {
     source: DecoderSource,
     plan: FormatPlan,
     pipeline: PcmProcessingPipeline,
     input_scratch: Vec<u8>,
+    dsp_settings: Option<DspSettings>,
+    replay_gain_db: Option<f64>,
+    replay_gain_enabled: bool,
+    is_dop: bool,
+    is_dsd: bool,
     finished: bool,
 }
 
 impl DecoderHandle {
     fn new(source: DecoderSource) -> Result<Self, String> {
         let source_format = source.format();
+        let is_dop = matches!(&source, DecoderSource::Dop(_));
+        let is_dsd = matches!(&source, DecoderSource::Dsd(_));
         let capabilities =
             OutputCapabilities::new(vec![source_format]).map_err(|error| error.to_string())?;
         let plan = plan_output(source_format, &capabilities, FormatRequest::raw())
@@ -534,13 +567,122 @@ impl DecoderHandle {
             .try_reserve_exact(scratch_bytes)
             .map_err(|_| "Could not allocate bounded PAC processing scratch.".to_string())?;
         input_scratch.resize(scratch_bytes, 0);
+        let replay_gain_db = source.replay_gain_db();
         Ok(Self {
             source,
             plan,
             pipeline,
             input_scratch,
+            dsp_settings: None,
+            replay_gain_db,
+            replay_gain_enabled: false,
+            is_dop,
+            is_dsd,
             finished: false,
         })
+    }
+
+    fn set_dsp_preset(&mut self, preset: u8) -> Result<(), String> {
+        let settings = DspSettings::preset(preset)
+            .ok_or_else(|| "PAC DSP preset must be between 0 and 3.".to_string())?;
+        self.apply_dsp_settings(settings.enabled.then_some(settings))
+    }
+
+    // This mirrors the fixed JNI payload fields; the boundary validates its length and values.
+    #[allow(clippy::too_many_arguments)]
+    fn set_dsp_settings(
+        &mut self,
+        gains_db: [f64; 10],
+        crossfeed_mix: f64,
+        stereo_width: f64,
+        bass_db: f64,
+        treble_db: f64,
+        compressor_enabled: bool,
+        compressor_threshold_db: f64,
+        compressor_ratio: f64,
+        compressor_knee_db: f64,
+        compressor_attack_ms: f64,
+        compressor_release_ms: f64,
+        limiter_enabled: bool,
+    ) -> Result<(), String> {
+        if self.is_dop || self.is_dsd {
+            return Err("DSP is unavailable for DSD/DoP playback.".into());
+        }
+        let settings = DspSettings::custom(
+            gains_db,
+            crossfeed_mix,
+            stereo_width,
+            bass_db,
+            treble_db,
+            compressor_enabled,
+            compressor_threshold_db,
+            compressor_ratio,
+            compressor_knee_db,
+            compressor_attack_ms,
+            compressor_release_ms,
+            limiter_enabled,
+        )
+        .map_err(|error| error.to_string())?;
+        self.apply_dsp_settings(settings)
+    }
+
+    fn set_replay_gain_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        if (self.is_dop || self.is_dsd) && enabled {
+            return Err("ReplayGain is unavailable for DSD/DoP playback.".into());
+        }
+        let previous = self.replay_gain_enabled;
+        self.replay_gain_enabled = enabled;
+        if let Err(error) = self.rebuild_processing_pipeline() {
+            self.replay_gain_enabled = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn apply_dsp_settings(&mut self, settings: Option<DspSettings>) -> Result<(), String> {
+        if (self.is_dop || self.is_dsd) && settings.is_some() {
+            return Err("DSP is unavailable for DSD/DoP playback.".into());
+        }
+        self.dsp_settings = settings;
+        self.rebuild_processing_pipeline()
+    }
+
+    fn rebuild_processing_pipeline(&mut self) -> Result<(), String> {
+        let source_format = self.source.format();
+        let capabilities =
+            OutputCapabilities::new(vec![source_format]).map_err(|error| error.to_string())?;
+        let replay_gain_db = if self.replay_gain_enabled {
+            self.replay_gain_db
+        } else {
+            None
+        };
+        let effective_settings = effective_dsp_settings(self.dsp_settings, replay_gain_db);
+        let request = if effective_settings.is_some() {
+            FormatRequest::adaptive()
+        } else {
+            FormatRequest::raw()
+        };
+        let plan = plan_output(source_format, &capabilities, request)
+            .map_err(|error| error.to_string())?;
+        let dsp = effective_settings.map(|mut settings| {
+            let maximum_frequency = (source_format.sample_rate_hz as f64 * 0.45).max(20.0);
+            for band in &mut settings.bands {
+                band.frequency_hz = band.frequency_hz.min(maximum_frequency);
+            }
+            settings
+        });
+        let pipeline = PcmProcessingPipeline::new_with_dsp(
+            plan.clone(),
+            4_096,
+            PcmDither::None,
+            0x5041_4301,
+            dsp,
+        )
+        .map_err(|error| error.to_string())?;
+        self.plan = plan;
+        self.pipeline = pipeline;
+        self.finished = false;
+        Ok(())
     }
 
     fn read_frames(&mut self, destination: &mut [u8]) -> Result<usize, String> {
@@ -564,86 +706,111 @@ impl DecoderHandle {
             return Ok(0);
         }
 
-        // Bound each decoder read by the output buffer after accounting for
-        // resampling expansion and any FIR history released by this call.
-        // required_output_capacity is a read-only preflight, so binary search
-        // does not consume decoder or pipeline state.
-        let maximum_input_frames = (self.input_scratch.len() / input_frame_bytes).min(4_096);
-        let mut low = 0usize;
-        let mut high = maximum_input_frames;
-        while low < high {
-            let candidate = low + (high - low).div_ceil(2);
-            let candidate_bytes = candidate
+        let mut written_frames = 0usize;
+        let maximum_output_frames = destination.len() / output_frame_bytes;
+        while written_frames < maximum_output_frames && !self.finished {
+            let written_bytes = written_frames
+                .checked_mul(output_frame_bytes)
+                .ok_or_else(|| "PAC output offset overflow.".to_string())?;
+            let remaining_output = &mut destination[written_bytes..];
+
+            // A short decoder read can produce no output while the limiter
+            // fills its lookahead. Keep reading until this caller's buffer is
+            // full or the upstream source and limiter have both drained.
+            let maximum_input_frames = (self.input_scratch.len() / input_frame_bytes).min(4_096);
+            let mut low = 0usize;
+            let mut high = maximum_input_frames;
+            while low < high {
+                let candidate = low + (high - low).div_ceil(2);
+                let candidate_bytes = candidate
+                    .checked_mul(input_frame_bytes)
+                    .ok_or_else(|| "PAC processing input size overflow.".to_string())?;
+                let required = self
+                    .pipeline
+                    .required_output_capacity(candidate_bytes)
+                    .map_err(|error| error.to_string())?;
+                if required <= remaining_output.len() {
+                    low = candidate;
+                } else {
+                    high = candidate - 1;
+                }
+            }
+
+            if low == 0 {
+                if written_frames > 0 {
+                    break;
+                }
+                return Err(
+                    "PAC output buffer is too small for one negotiated PCM input chunk.".into(),
+                );
+            }
+            let requested_bytes = low
                 .checked_mul(input_frame_bytes)
                 .ok_or_else(|| "PAC processing input size overflow.".to_string())?;
-            let required = self
-                .pipeline
-                .required_output_capacity(candidate_bytes)
+            let frames = self
+                .source
+                .read_frames(&mut self.input_scratch[..requested_bytes])
                 .map_err(|error| error.to_string())?;
-            if required <= destination.len() {
-                low = candidate;
+
+            let result = if frames == 0 {
+                self.pipeline
+                    .process(&[], remaining_output, true)
+                    .map_err(|error| error.to_string())?
             } else {
-                high = candidate - 1;
+                let input_bytes = frames
+                    .checked_mul(input_frame_bytes)
+                    .ok_or_else(|| "PAC processing byte count overflow.".to_string())?;
+                let end_of_input = self.source.has_known_duration()
+                    && self.source.position_frames() >= self.source.total_frames();
+                self.pipeline
+                    .process(
+                        &self.input_scratch[..input_bytes],
+                        remaining_output,
+                        end_of_input,
+                    )
+                    .map_err(|error| error.to_string())?
+            };
+
+            self.finished = result.finished;
+            written_frames = written_frames
+                .checked_add(result.produced_output_frames)
+                .ok_or_else(|| "PAC output frame count overflow.".to_string())?;
+            if result.produced_output_frames == 0 && self.finished {
+                break;
             }
         }
-
-        if low == 0 {
-            return Err(
-                "PAC output buffer is too small for one negotiated PCM input chunk.".into(),
-            );
-        }
-        let requested_bytes = low
-            .checked_mul(input_frame_bytes)
-            .ok_or_else(|| "PAC processing input size overflow.".to_string())?;
-        let frames = self
-            .source
-            .read_frames(&mut self.input_scratch[..requested_bytes])
-            .map_err(|error| error.to_string())?;
-
-        if frames == 0 {
-            let result = self
-                .pipeline
-                .process(&[], destination, true)
-                .map_err(|error| error.to_string())?;
-            self.finished = result.finished;
-            return Ok(result.produced_output_frames);
-        }
-
-        let input_bytes = frames
-            .checked_mul(input_frame_bytes)
-            .ok_or_else(|| "PAC processing byte count overflow.".to_string())?;
-        let end_of_input = self.source.has_known_duration()
-            && self.source.position_frames() >= self.source.total_frames();
-        let result = self
-            .pipeline
-            .process(
-                &self.input_scratch[..input_bytes],
-                destination,
-                end_of_input,
-            )
-            .map_err(|error| error.to_string())?;
-        self.finished = result.finished;
-        Ok(result.produced_output_frames)
+        Ok(written_frames)
     }
 
     fn seek_frame(&mut self, frame: u64) -> Result<(), String> {
         self.source
             .seek_frame(frame)
             .map_err(|error| error.to_string())?;
-        self.pipeline =
-            PcmProcessingPipeline::new(self.plan.clone(), 4_096, PcmDither::None, 0x5041_4301)
-                .map_err(|error| error.to_string())?;
+        self.rebuild_processing_pipeline()?;
         self.finished = false;
         Ok(())
     }
 }
 
-fn throw(env: &mut JNIEnv<'_>, message: impl AsRef<str>) {
-    let _ = env.throw_new("java/lang/IllegalStateException", message.as_ref());
+fn throw(env: &mut Env<'_>, message: impl AsRef<str>) {
+    let message = JNIString::new(message.as_ref());
+    let _ = env.throw_new(jni_str!("java/lang/IllegalStateException"), &message);
+}
+
+fn with_native_env<'local, T>(
+    mut unowned_env: EnvUnowned<'local>,
+    operation: impl FnOnce(&mut Env<'local>) -> jni::errors::Result<T>,
+) -> T
+where
+    T: Default,
+{
+    unowned_env
+        .with_env(operation)
+        .resolve::<ThrowRuntimeExAndDefault>()
 }
 
 fn with_decoder<T>(
-    env: &mut JNIEnv<'_>,
+    env: &mut Env<'_>,
     handle: jlong,
     operation: impl FnOnce(&mut DecoderHandle) -> Result<T, String>,
 ) -> Option<T> {
@@ -669,332 +836,528 @@ fn with_decoder<T>(
     }
 }
 
-#[no_mangle]
-pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeOpen(
-    mut env: JNIEnv<'_>,
-    _this: JObject<'_>,
-    path: JString<'_>,
-) -> jlong {
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<jlong, String> {
-        let path: String = env
-            .get_string(&path)
-            .map_err(|error| error.to_string())?
-            .into();
-        if path.trim().is_empty() {
-            return Err("PAC requires a non-empty local file path.".into());
+fn open_path_handle(path: &str, dop: bool) -> Result<jlong, String> {
+    let file = File::open(path).map_err(|error| {
+        if dop {
+            format!("Could not open the selected DoP source: {error}")
+        } else {
+            format!("Could not open the selected audio file: {error}")
         }
-        let file = File::open(&path)
-            .map_err(|error| format!("Could not open the selected audio file: {error}"))?;
-        let source = open_decoder(file)?;
-        Ok(Box::into_raw(Box::new(DecoderHandle::new(source)?)) as jlong)
-    }));
-    match result {
-        Ok(Ok(handle)) => handle,
-        Ok(Err(error)) => {
-            throw(&mut env, error);
-            0
-        }
-        Err(_) => {
-            throw(
-                &mut env,
-                "PAC native decoder failed while opening the file.",
-            );
-            0
-        }
+    })?;
+    let source = if dop {
+        open_dop_decoder(file)?
+    } else {
+        open_decoder(file)?
+    };
+    Ok(Box::into_raw(Box::new(DecoderHandle::new(source)?)) as jlong)
+}
+
+fn open_fd_handle(fd: jint, offset: jlong, length: jlong, dop: bool) -> Result<jlong, String> {
+    if fd < 0 {
+        return Err(if dop {
+            "PAC received an invalid DoP file descriptor.".into()
+        } else {
+            "PAC received an invalid file descriptor.".into()
+        });
     }
+    // Ownership transfers from ParcelFileDescriptor.detachFd() to this call.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let offset = u64::try_from(offset)
+        .map_err(|_| "PAC file descriptor offset must be non-negative.".to_string())?;
+    let source = BoundedFdSource::new(file, offset, length)?;
+    let source = if dop {
+        open_dop_decoder(source)?
+    } else {
+        open_decoder(source)?
+    };
+    Ok(Box::into_raw(Box::new(DecoderHandle::new(source)?)) as jlong)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeOpenDop(
-    mut env: JNIEnv<'_>,
-    _this: JObject<'_>,
-    path: JString<'_>,
+pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeOpen<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    path: JString<'local>,
 ) -> jlong {
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<jlong, String> {
-        let path: String = env
-            .get_string(&path)
-            .map_err(|error| error.to_string())?
-            .into();
+    with_native_env(env, |env| {
+        let path: String = match path.try_to_string(env) {
+            Ok(path) => path,
+            Err(error) => {
+                throw(
+                    env,
+                    format!("Could not read the selected audio path: {error}"),
+                );
+                return Ok(0);
+            }
+        };
         if path.trim().is_empty() {
-            return Err("PAC requires a non-empty local DoP source path.".into());
+            throw(env, "PAC requires a non-empty local file path.");
+            return Ok(0);
         }
-        let file = File::open(&path)
-            .map_err(|error| format!("Could not open the selected DoP source: {error}"))?;
-        let source = open_dop_decoder(file)?;
-        Ok(Box::into_raw(Box::new(DecoderHandle::new(source)?)) as jlong)
-    }));
-    match result {
-        Ok(Ok(handle)) => handle,
-        Ok(Err(error)) => {
-            throw(&mut env, error);
-            0
-        }
-        Err(_) => {
-            throw(
-                &mut env,
-                "PAC native DoP decoder failed while opening the file.",
-            );
-            0
-        }
-    }
+        let result = catch_unwind(AssertUnwindSafe(|| open_path_handle(&path, false)));
+        Ok(match result {
+            Ok(Ok(handle)) => handle,
+            Ok(Err(error)) => {
+                throw(env, error);
+                0
+            }
+            Err(_) => {
+                throw(env, "PAC native decoder failed while opening the file.");
+                0
+            }
+        })
+    })
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeOpenDopFd(
-    mut env: JNIEnv<'_>,
-    _this: JObject<'_>,
+pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeOpenDop<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    path: JString<'local>,
+) -> jlong {
+    with_native_env(env, |env| {
+        let path: String = match path.try_to_string(env) {
+            Ok(path) => path,
+            Err(error) => {
+                throw(
+                    env,
+                    format!("Could not read the selected DoP source path: {error}"),
+                );
+                return Ok(0);
+            }
+        };
+        if path.trim().is_empty() {
+            throw(env, "PAC requires a non-empty local DoP source path.");
+            return Ok(0);
+        }
+        let result = catch_unwind(AssertUnwindSafe(|| open_path_handle(&path, true)));
+        Ok(match result {
+            Ok(Ok(handle)) => handle,
+            Ok(Err(error)) => {
+                throw(env, error);
+                0
+            }
+            Err(_) => {
+                throw(env, "PAC native DoP decoder failed while opening the file.");
+                0
+            }
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeOpenDopFd<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
     fd: jint,
     offset: jlong,
     length: jlong,
 ) -> jlong {
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<jlong, String> {
-        if fd < 0 {
-            return Err("PAC received an invalid DoP file descriptor.".into());
-        }
-        let file = unsafe { File::from_raw_fd(fd) };
-        let offset = u64::try_from(offset)
-            .map_err(|_| "PAC DoP file descriptor offset must be non-negative.".to_string())?;
-        let source = BoundedFdSource::new(file, offset, length)?;
-        let source = open_dop_decoder(source)?;
-        Ok(Box::into_raw(Box::new(DecoderHandle::new(source)?)) as jlong)
-    }));
-    match result {
-        Ok(Ok(handle)) => handle,
-        Ok(Err(error)) => {
-            throw(&mut env, error);
-            0
-        }
-        Err(_) => {
-            throw(
-                &mut env,
-                "PAC native DoP decoder failed while opening the file descriptor.",
-            );
-            0
-        }
-    }
+    with_native_env(env, |env| {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            open_fd_handle(fd, offset, length, true)
+        }));
+        Ok(match result {
+            Ok(Ok(handle)) => handle,
+            Ok(Err(error)) => {
+                throw(env, error);
+                0
+            }
+            Err(_) => {
+                throw(
+                    env,
+                    "PAC native DoP decoder failed while opening the file descriptor.",
+                );
+                0
+            }
+        })
+    })
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeOpenFd(
-    mut env: JNIEnv<'_>,
-    _this: JObject<'_>,
+pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeOpenFd<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
     fd: jint,
     offset: jlong,
     length: jlong,
 ) -> jlong {
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<jlong, String> {
-        if fd < 0 {
-            return Err("PAC received an invalid file descriptor.".into());
-        }
-        // Ownership transfers from ParcelFileDescriptor.detachFd() to this call.
-        let file = unsafe { File::from_raw_fd(fd) };
-        let offset = u64::try_from(offset)
-            .map_err(|_| "PAC file descriptor offset must be non-negative.".to_string())?;
-        let source = BoundedFdSource::new(file, offset, length)?;
-        let source = open_decoder(source)?;
-        Ok(Box::into_raw(Box::new(DecoderHandle::new(source)?)) as jlong)
-    }));
-    match result {
-        Ok(Ok(handle)) => handle,
-        Ok(Err(error)) => {
-            throw(&mut env, error);
-            0
-        }
-        Err(_) => {
-            throw(
-                &mut env,
-                "PAC native decoder failed while opening the file descriptor.",
-            );
-            0
-        }
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeSampleRate(
-    mut env: JNIEnv<'_>,
-    _this: JObject<'_>,
-    handle: jlong,
-) -> jint {
-    with_decoder(&mut env, handle, |decoder| {
-        Ok(decoder.source.format().sample_rate_hz as jint)
-    })
-    .unwrap_or(0)
-}
-
-#[no_mangle]
-pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeChannelCount(
-    mut env: JNIEnv<'_>,
-    _this: JObject<'_>,
-    handle: jlong,
-) -> jint {
-    with_decoder(&mut env, handle, |decoder| {
-        Ok(decoder.source.format().channels() as jint)
-    })
-    .unwrap_or(0)
-}
-
-#[no_mangle]
-pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeEncoding(
-    mut env: JNIEnv<'_>,
-    _this: JObject<'_>,
-    handle: jlong,
-) -> jint {
-    with_decoder(&mut env, handle, |decoder| {
-        use crate::SampleEncoding::*;
-        Ok(match decoder.source.format().encoding {
-            PcmS16Le => 2,
-            Pcm24LePacked => 3,
-            PcmS32Le => 4,
+    with_native_env(env, |env| {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            open_fd_handle(fd, offset, length, false)
+        }));
+        Ok(match result {
+            Ok(Ok(handle)) => handle,
+            Ok(Err(error)) => {
+                throw(env, error);
+                0
+            }
+            Err(_) => {
+                throw(
+                    env,
+                    "PAC native decoder failed while opening the file descriptor.",
+                );
+                0
+            }
         })
     })
-    .unwrap_or(0)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeOutputSampleRate(
-    mut env: JNIEnv<'_>,
-    _this: JObject<'_>,
+pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeSampleRate<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
     handle: jlong,
 ) -> jint {
-    with_decoder(&mut env, handle, |decoder| {
-        Ok(decoder.plan.output_format.sample_rate_hz as jint)
-    })
-    .unwrap_or(0)
-}
-
-#[no_mangle]
-pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeOutputChannelCount(
-    mut env: JNIEnv<'_>,
-    _this: JObject<'_>,
-    handle: jlong,
-) -> jint {
-    with_decoder(&mut env, handle, |decoder| {
-        Ok(decoder.plan.output_format.channels() as jint)
-    })
-    .unwrap_or(0)
-}
-
-#[no_mangle]
-pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeOutputEncoding(
-    mut env: JNIEnv<'_>,
-    _this: JObject<'_>,
-    handle: jlong,
-) -> jint {
-    with_decoder(&mut env, handle, |decoder| {
-        use crate::SampleEncoding::*;
-        Ok(match decoder.plan.output_format.encoding {
-            PcmS16Le => 2,
-            Pcm24LePacked => 3,
-            PcmS32Le => 4,
+    with_native_env(env, |env| {
+        Ok(with_decoder(env, handle, |decoder| {
+            Ok(decoder.source.format().sample_rate_hz as jint)
         })
+        .unwrap_or(0))
     })
-    .unwrap_or(0)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeDurationFrames(
-    mut env: JNIEnv<'_>,
-    _this: JObject<'_>,
+pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeChannelCount<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jint {
+    with_native_env(env, |env| {
+        Ok(with_decoder(env, handle, |decoder| {
+            Ok(decoder.source.format().channels() as jint)
+        })
+        .unwrap_or(0))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeEncoding<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jint {
+    with_native_env(env, |env| {
+        Ok(with_decoder(env, handle, |decoder| {
+            use crate::SampleEncoding::*;
+            Ok(match decoder.source.format().encoding {
+                PcmS16Le => 2,
+                Pcm24LePacked => 3,
+                PcmS32Le => 4,
+            })
+        })
+        .unwrap_or(0))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeOutputSampleRate<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jint {
+    with_native_env(env, |env| {
+        Ok(with_decoder(env, handle, |decoder| {
+            Ok(decoder.plan.output_format.sample_rate_hz as jint)
+        })
+        .unwrap_or(0))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeOutputChannelCount<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jint {
+    with_native_env(env, |env| {
+        Ok(with_decoder(env, handle, |decoder| {
+            Ok(decoder.plan.output_format.channels() as jint)
+        })
+        .unwrap_or(0))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeOutputEncoding<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jint {
+    with_native_env(env, |env| {
+        Ok(with_decoder(env, handle, |decoder| {
+            use crate::SampleEncoding::*;
+            Ok(match decoder.plan.output_format.encoding {
+                PcmS16Le => 2,
+                Pcm24LePacked => 3,
+                PcmS32Le => 4,
+            })
+        })
+        .unwrap_or(0))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeDurationFrames<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
     handle: jlong,
 ) -> jlong {
-    with_decoder(&mut env, handle, |decoder| {
-        i64::try_from(decoder.source.total_frames())
-            .map_err(|_| "Audio duration exceeds the Android frame counter.".to_string())
+    with_native_env(env, |env| {
+        Ok(with_decoder(env, handle, |decoder| {
+            i64::try_from(decoder.source.total_frames())
+                .map_err(|_| "Audio duration exceeds the Android frame counter.".to_string())
+        })
+        .unwrap_or(0) as jlong)
     })
-    .unwrap_or(0) as jlong
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeHasKnownDuration(
-    mut env: JNIEnv<'_>,
-    _this: JObject<'_>,
+pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeHasKnownDuration<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
     handle: jlong,
 ) -> jboolean {
-    with_decoder(&mut env, handle, |decoder| {
-        Ok(decoder.source.has_known_duration())
+    with_native_env(env, |env| {
+        Ok(with_decoder(env, handle, |decoder| {
+            Ok(decoder.source.has_known_duration())
+        })
+        .unwrap_or(false) as jboolean)
     })
-    .unwrap_or(false) as jboolean
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeRead(
-    mut env: JNIEnv<'_>,
-    _this: JObject<'_>,
+pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeRead<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
     handle: jlong,
-    buffer: JObject<'_>,
+    buffer: JByteBuffer<'local>,
     max_bytes: jint,
 ) -> jint {
-    let buffer = JByteBuffer::from(buffer);
-    let address = match env.get_direct_buffer_address(&buffer) {
-        Ok(address) if !address.is_null() => address,
-        _ => {
-            throw(&mut env, "PAC PCM output requires a direct ByteBuffer.");
-            return -1;
+    with_native_env(env, |env| {
+        let address = match env.get_direct_buffer_address(&buffer) {
+            Ok(address) if !address.is_null() => address,
+            Ok(_) => {
+                throw(env, "PAC PCM output requires a direct ByteBuffer.");
+                return Ok(-1);
+            }
+            Err(error) => {
+                throw(env, format!("Could not access the PAC PCM buffer: {error}"));
+                return Ok(-1);
+            }
+        };
+        let capacity = match env.get_direct_buffer_capacity(&buffer) {
+            Ok(capacity) => capacity,
+            Err(error) => {
+                throw(
+                    env,
+                    format!("Could not inspect the PAC PCM buffer: {error}"),
+                );
+                return Ok(-1);
+            }
+        };
+        if max_bytes <= 0 || max_bytes as usize > capacity {
+            throw(env, "PAC PCM buffer length is invalid.");
+            return Ok(-1);
         }
-    };
-    let capacity = match env.get_direct_buffer_capacity(&buffer) {
-        Ok(capacity) => capacity,
-        Err(error) => {
-            throw(
-                &mut env,
-                format!("Could not inspect the PAC PCM buffer: {error}"),
-            );
-            return -1;
-        }
-    };
-    if max_bytes <= 0 || max_bytes as usize > capacity {
-        throw(&mut env, "PAC PCM buffer length is invalid.");
-        return -1;
-    }
-    with_decoder(&mut env, handle, |decoder| {
-        let output_format = decoder.plan.output_format;
-        let frame_bytes = output_format
-            .bytes_per_frame()
-            .map_err(|error| error.to_string())?;
-        let length = max_bytes as usize;
-        if length % frame_bytes != 0 {
-            return Err("PAC PCM buffer must contain complete negotiated sample frames.".into());
-        }
-        let output = unsafe { std::slice::from_raw_parts_mut(address, length) };
-        let frames = decoder.read_frames(output)?;
-        let bytes = frames
-            .checked_mul(frame_bytes)
-            .ok_or_else(|| "PAC PCM byte count overflow.".to_string())?;
-        jint::try_from(bytes)
-            .map_err(|_| "PAC PCM block exceeds Android buffer limits.".to_string())
+        Ok(with_decoder(env, handle, |decoder| {
+            let output_format = decoder.plan.output_format;
+            let frame_bytes = output_format
+                .bytes_per_frame()
+                .map_err(|error| error.to_string())?;
+            let length = max_bytes as usize;
+            if length % frame_bytes != 0 {
+                return Err(
+                    "PAC PCM buffer must contain complete negotiated sample frames.".into(),
+                );
+            }
+            let output = unsafe { std::slice::from_raw_parts_mut(address, length) };
+            let frames = decoder.read_frames(output)?;
+            let bytes = frames
+                .checked_mul(frame_bytes)
+                .ok_or_else(|| "PAC PCM byte count overflow.".to_string())?;
+            jint::try_from(bytes)
+                .map_err(|_| "PAC PCM block exceeds Android buffer limits.".to_string())
+        })
+        .unwrap_or(-1))
     })
-    .unwrap_or(-1)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeSeek(
-    mut env: JNIEnv<'_>,
-    _this: JObject<'_>,
+pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeSeek<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
     handle: jlong,
     frame: jlong,
 ) -> jboolean {
-    with_decoder(&mut env, handle, |decoder| {
-        let frame = u64::try_from(frame)
-            .map_err(|_| "PAC seek position must be non-negative.".to_string())?;
-        decoder.seek_frame(frame)?;
-        Ok(true)
+    with_native_env(env, |env| {
+        Ok(with_decoder(env, handle, |decoder| {
+            let frame = u64::try_from(frame)
+                .map_err(|_| "PAC seek position must be non-negative.".to_string())?;
+            decoder.seek_frame(frame)?;
+            Ok(true)
+        })
+        .unwrap_or(false) as jboolean)
     })
-    .unwrap_or(false) as jboolean
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeClose(
-    _env: JNIEnv<'_>,
+pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeSetReplayGain(
+    env: EnvUnowned<'_>,
     _this: JObject<'_>,
     handle: jlong,
-) {
-    if handle != 0 {
-        // Ownership is transferred by nativeOpen and consumed exactly once here.
-        unsafe {
-            drop(Box::from_raw(handle as *mut DecoderHandle));
+    enabled: jboolean,
+) -> jboolean {
+    with_native_env(env, |env| {
+        Ok(with_decoder(env, handle, |decoder| {
+            decoder.set_replay_gain_enabled(enabled)?;
+            Ok(true)
+        })
+        .unwrap_or(false) as jboolean)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeSetDspPreset<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    preset: jint,
+) -> jboolean {
+    with_native_env(env, |env| {
+        Ok(with_decoder(env, handle, |decoder| {
+            let preset = u8::try_from(preset)
+                .map_err(|_| "PAC DSP preset must be between 0 and 3.".to_string())?;
+            decoder.set_dsp_preset(preset)?;
+            Ok(true)
+        })
+        .unwrap_or(false) as jboolean)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeSetDspSettings<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    settings: JString<'local>,
+) -> jboolean {
+    with_native_env(env, |env| {
+        let raw = match settings.try_to_string(env) {
+            Ok(value) => value,
+            Err(error) => {
+                throw(env, format!("PAC DSP settings could not be read: {error}"));
+                return Ok(false);
+            }
+        };
+        let values = raw
+            .split(',')
+            .map(str::parse::<f64>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "PAC DSP settings contain an invalid number.".to_string());
+        let values = match values {
+            Ok(values) if values.len() == 21 => values,
+            Ok(_) => {
+                throw(env, "PAC DSP requires 21 numeric settings.");
+                return Ok(false);
+            }
+            Err(error) => {
+                throw(env, error);
+                return Ok(false);
+            }
+        };
+        let gains: [f64; 10] = match values[..10].try_into() {
+            Ok(gains) => gains,
+            Err(_) => {
+                throw(env, "PAC EQ requires exactly 10 band gains.");
+                return Ok(false);
+            }
+        };
+        let crossfeed_mix = values[10];
+        let stereo_width = values[11];
+        let bass_db = values[12];
+        let treble_db = values[13];
+        let compressor_enabled = values[14] == 1.0;
+        let compressor_threshold_db = values[15];
+        let compressor_ratio = values[16];
+        let compressor_knee_db = values[17];
+        let compressor_attack_ms = values[18];
+        let compressor_release_ms = values[19];
+        let limiter_enabled = values[20] == 1.0;
+        if (values[14] != 0.0 && values[14] != 1.0) || (values[20] != 0.0 && values[20] != 1.0) {
+            throw(env, "PAC compressor and limiter flags must be 0 or 1.");
+            return Ok(false);
         }
-    }
+        Ok(with_decoder(env, handle, |decoder| {
+            decoder.set_dsp_settings(
+                gains,
+                crossfeed_mix,
+                stereo_width,
+                bass_db,
+                treble_db,
+                compressor_enabled,
+                compressor_threshold_db,
+                compressor_ratio,
+                compressor_knee_db,
+                compressor_attack_ms,
+                compressor_release_ms,
+                limiter_enabled,
+            )?;
+            Ok(true)
+        })
+        .unwrap_or(false) as jboolean)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_augztn_pocketlink_ssdbridge_PacNativeBridge_nativeClose<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) {
+    with_native_env(env, |_env| {
+        if handle != 0 {
+            // Ownership is transferred by nativeOpen and consumed exactly once here.
+            unsafe {
+                drop(Box::from_raw(handle as *mut DecoderHandle));
+            }
+        }
+        Ok(())
+    });
 }
 
 #[cfg(test)]
