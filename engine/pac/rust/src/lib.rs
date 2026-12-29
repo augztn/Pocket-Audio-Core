@@ -1,4 +1,4 @@
-//! PocketLink Audio Core (PAC).
+//! Pocket Audio Core (PAC).
 //!
 //! Developed by Augztn.
 //!
