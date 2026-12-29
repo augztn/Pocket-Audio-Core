@@ -4,6 +4,7 @@
 //! only the transforms declared by the plan. All scratch memory is allocated
 //! at construction; calls use caller-owned input/output buffers.
 
+use crate::dsp::{DspError, DspProcessor, DspSettings};
 use crate::format::{FormatPlan, FormatTransform, PlaybackMode};
 use crate::pcm_convert::{
     decode_interleaved, encode_interleaved, PcmConversionError, PcmDither, PcmDitherRng,
@@ -11,6 +12,7 @@ use crate::pcm_convert::{
 use crate::resampler::{
     PolyphaseSincResampler, ResamplerConfig, ResamplerError, StreamingPolyphaseSincResampler,
 };
+use crate::true_peak::{TruePeakError, TruePeakLimiter};
 use std::fmt;
 
 const MAX_PIPELINE_INPUT_FRAMES: usize = 4096;
@@ -35,6 +37,8 @@ pub enum PcmPipelineError {
     Format(String),
     Conversion(PcmConversionError),
     Resampler(ResamplerError),
+    Dsp(DspError),
+    TruePeak(TruePeakError),
     SizeOverflow,
 }
 
@@ -67,12 +71,20 @@ impl fmt::Display for PcmPipelineError {
             Self::Format(message) => write!(f, "PCM format error: {message}"),
             Self::Conversion(error) => write!(f, "PCM conversion failed: {error}"),
             Self::Resampler(error) => write!(f, "resampling failed: {error}"),
+            Self::Dsp(error) => write!(f, "DSP processing failed: {error}"),
+            Self::TruePeak(error) => write!(f, "true-peak limiting failed: {error}"),
             Self::SizeOverflow => write!(f, "PAC pipeline buffer or frame count overflow"),
         }
     }
 }
 
 impl std::error::Error for PcmPipelineError {}
+
+impl From<DspError> for PcmPipelineError {
+    fn from(value: DspError) -> Self {
+        Self::Dsp(value)
+    }
+}
 
 impl From<PcmConversionError> for PcmPipelineError {
     fn from(value: PcmConversionError) -> Self {
@@ -82,6 +94,12 @@ impl From<PcmConversionError> for PcmPipelineError {
 impl From<ResamplerError> for PcmPipelineError {
     fn from(value: ResamplerError) -> Self {
         Self::Resampler(value)
+    }
+}
+
+impl From<TruePeakError> for PcmPipelineError {
+    fn from(value: TruePeakError) -> Self {
+        Self::TruePeak(value)
     }
 }
 
@@ -110,6 +128,10 @@ pub struct PcmProcessingPipeline {
     resampler: Option<StreamingPolyphaseSincResampler>,
     dither: PcmDither,
     dither_rng: PcmDitherRng,
+    dsp: Option<DspProcessor>,
+    limiter: Option<TruePeakLimiter>,
+    limited_f64: Vec<f64>,
+    input_finished: bool,
     finished: bool,
 }
 
@@ -120,10 +142,25 @@ impl PcmProcessingPipeline {
         dither: PcmDither,
         dither_seed: u64,
     ) -> Result<Self, PcmPipelineError> {
+        Self::new_with_dsp(plan, max_input_frames, dither, dither_seed, None)
+    }
+
+    pub fn new_with_dsp(
+        plan: FormatPlan,
+        max_input_frames: usize,
+        dither: PcmDither,
+        dither_seed: u64,
+        dsp_settings: Option<DspSettings>,
+    ) -> Result<Self, PcmPipelineError> {
         if !(1..=MAX_PIPELINE_INPUT_FRAMES).contains(&max_input_frames) {
             return Err(PcmPipelineError::InvalidInputCapacity(max_input_frames));
         }
         validate_plan(&plan, dither)?;
+        if plan.mode == PlaybackMode::Raw
+            && dsp_settings.is_some_and(|settings| settings.enabled || settings.limiter_enabled)
+        {
+            return Err(PcmPipelineError::InvalidPlan("RAW mode cannot enable DSP"));
+        }
 
         let input_channels = plan.source_format.channels() as usize;
         let output_channels = plan.output_format.channels() as usize;
@@ -155,20 +192,51 @@ impl PcmProcessingPipeline {
         } else {
             max_input_frames
         };
-        let output_samples = max_output_frames
+        let limiter = dsp_settings
+            .filter(|settings| settings.limiter_enabled)
+            .map(|_| {
+                TruePeakLimiter::new(
+                    output_channels,
+                    plan.output_format.sample_rate_hz,
+                    max_output_frames,
+                )
+            })
+            .transpose()?;
+        let maximum_encoded_frames = max_output_frames
+            .checked_add(
+                limiter
+                    .as_ref()
+                    .map_or(0, TruePeakLimiter::lookahead_frames),
+            )
+            .ok_or(PcmPipelineError::SizeOverflow)?;
+        let resample_samples = max_output_frames
             .checked_mul(output_channels)
             .ok_or(PcmPipelineError::SizeOverflow)?;
+        let encoded_samples = maximum_encoded_frames
+            .checked_mul(output_channels)
+            .ok_or(PcmPipelineError::SizeOverflow)?;
+
+        let dsp = dsp_settings
+            .filter(|settings| settings.enabled)
+            .map(|settings| {
+                DspProcessor::new(settings, plan.output_format.sample_rate_hz, output_channels)
+            })
+            .transpose()?;
 
         Ok(Self {
             plan,
             max_input_frames,
             decoded_f64: vec![0.0; input_samples],
             resample_input_f32: vec![0.0; input_samples],
-            resample_output_f32: vec![0.0; output_samples],
-            encoded_f64: vec![0.0; output_samples],
+            resample_output_f32: vec![0.0; resample_samples],
+            encoded_f64: vec![0.0; resample_samples],
             resampler,
             dither,
             dither_rng: PcmDitherRng::new(dither_seed),
+            dsp,
+            limiter,
+            limited_f64: vec![0.0; encoded_samples],
+            input_finished: false,
             finished: false,
         })
     }
@@ -205,10 +273,20 @@ impl PcmProcessingPipeline {
                 maximum: self.max_input_frames,
             });
         }
-        let output_frames = if let Some(stream) = &self.resampler {
+        let output_frames = if self.input_finished {
+            0
+        } else if let Some(stream) = &self.resampler {
             stream.output_capacity_for_next_call(input_frames)?
         } else {
             input_frames
+        };
+        let output_frames = if let Some(limiter) = &self.limiter {
+            output_frames
+                .checked_add(limiter.pending_frames())
+                .ok_or(PcmPipelineError::SizeOverflow)?
+                .saturating_sub(limiter.lookahead_frames())
+        } else {
+            output_frames
         };
         output_frames
             .checked_mul(
@@ -242,11 +320,20 @@ impl PcmProcessingPipeline {
                 maximum: self.max_input_frames,
             });
         }
-        let output_frames = if let Some(stream) = &self.resampler {
+        let output_frames = if self.input_finished {
+            0
+        } else if let Some(stream) = &self.resampler {
             stream.max_output_capacity_for_chunk(frames)?
         } else {
             frames
         };
+        let output_frames = output_frames
+            .checked_add(
+                self.limiter
+                    .as_ref()
+                    .map_or(0, TruePeakLimiter::lookahead_frames),
+            )
+            .ok_or(PcmPipelineError::SizeOverflow)?;
         output_frames
             .checked_mul(
                 self.plan
@@ -265,7 +352,7 @@ impl PcmProcessingPipeline {
         output: &mut [u8],
         end_of_input: bool,
     ) -> Result<PcmPipelineOutput, PcmPipelineError> {
-        if self.finished {
+        if self.finished || (self.input_finished && !input.is_empty()) {
             return Err(PcmPipelineError::AlreadyFinished);
         }
         let required_output_bytes = self.required_output_capacity(input.len())?;
@@ -285,7 +372,7 @@ impl PcmProcessingPipeline {
 
         // No transforms means byte-exact preservation. This is the RAW path
         // and also the optimal path when Adaptive finds the source supported.
-        if self.plan.preserves_source_pcm() {
+        if self.plan.preserves_source_pcm() && self.dsp.is_none() && self.limiter.is_none() {
             output[..input.len()].copy_from_slice(input);
             self.finished = end_of_input;
             return Ok(PcmPipelineOutput {
@@ -298,54 +385,89 @@ impl PcmProcessingPipeline {
         }
 
         let channels = self.plan.source_format.channels() as usize;
-        let input_samples = input_frames
-            .checked_mul(channels)
-            .ok_or(PcmPipelineError::SizeOverflow)?;
-        decode_interleaved(
-            input,
-            self.plan.source_format.encoding,
-            &mut self.decoded_f64[..input_samples],
-        )?;
-
-        let output_samples = if let Some(stream) = &mut self.resampler {
-            for (target, source) in self.resample_input_f32[..input_samples]
-                .iter_mut()
-                .zip(self.decoded_f64[..input_samples].iter())
-            {
-                *target = *source as f32;
-            }
-            let result = stream.process_interleaved(
-                &self.resample_input_f32[..input_samples],
-                &mut self.resample_output_f32,
-                end_of_input,
-            )?;
-            let produced_samples = result
-                .produced_output_frames
+        let mut upstream_finished = self.input_finished;
+        let output_samples = if self.input_finished {
+            0
+        } else {
+            let input_samples = input_frames
                 .checked_mul(channels)
                 .ok_or(PcmPipelineError::SizeOverflow)?;
-            for (target, source) in self.encoded_f64[..produced_samples]
-                .iter_mut()
-                .zip(self.resample_output_f32[..produced_samples].iter())
-            {
-                *target = *source as f64;
+            decode_interleaved(
+                input,
+                self.plan.source_format.encoding,
+                &mut self.decoded_f64[..input_samples],
+            )?;
+
+            if let Some(stream) = &mut self.resampler {
+                for (target, source) in self.resample_input_f32[..input_samples]
+                    .iter_mut()
+                    .zip(self.decoded_f64[..input_samples].iter())
+                {
+                    *target = *source as f32;
+                }
+                let result = stream.process_interleaved(
+                    &self.resample_input_f32[..input_samples],
+                    &mut self.resample_output_f32,
+                    end_of_input,
+                )?;
+                let produced_samples = result
+                    .produced_output_frames
+                    .checked_mul(channels)
+                    .ok_or(PcmPipelineError::SizeOverflow)?;
+                for (target, source) in self.encoded_f64[..produced_samples]
+                    .iter_mut()
+                    .zip(self.resample_output_f32[..produced_samples].iter())
+                {
+                    *target = *source as f64;
+                }
+                upstream_finished = result.finished;
+                produced_samples
+            } else {
+                self.encoded_f64[..input_samples]
+                    .copy_from_slice(&self.decoded_f64[..input_samples]);
+                upstream_finished = end_of_input;
+                input_samples
             }
-            if result.finished {
+        };
+        self.input_finished = upstream_finished;
+
+        if let Some(dsp) = &mut self.dsp {
+            dsp.process(&mut self.encoded_f64[..output_samples])?;
+        }
+
+        let (samples_to_encode, samples_to_encode_len) = if let Some(limiter) = &mut self.limiter {
+            let output_frame_bytes = self
+                .plan
+                .output_format
+                .bytes_per_frame()
+                .map_err(|error| PcmPipelineError::Format(error.to_string()))?;
+            let output_capacity_frames = output.len() / output_frame_bytes;
+            let output_capacity_samples = output_capacity_frames
+                .min(self.limited_f64.len() / channels)
+                .checked_mul(channels)
+                .ok_or(PcmPipelineError::SizeOverflow)?;
+            let produced_frames = limiter.process(
+                &self.encoded_f64[..output_samples],
+                &mut self.limited_f64[..output_capacity_samples],
+                upstream_finished,
+            )?;
+            let produced_samples = produced_frames
+                .checked_mul(channels)
+                .ok_or(PcmPipelineError::SizeOverflow)?;
+            if upstream_finished && limiter.pending_frames() == 0 {
                 self.finished = true;
             }
-            produced_samples
+            (&self.limited_f64[..produced_samples], produced_samples)
         } else {
-            self.encoded_f64[..input_samples].copy_from_slice(&self.decoded_f64[..input_samples]);
-            if end_of_input {
-                self.finished = true;
-            }
-            input_samples
+            self.finished = upstream_finished;
+            (&self.encoded_f64[..output_samples], output_samples)
         };
 
-        let produced_bytes = output_samples
+        let produced_bytes = samples_to_encode_len
             .checked_mul(self.plan.output_format.encoding.bytes_per_sample())
             .ok_or(PcmPipelineError::SizeOverflow)?;
         let report = encode_interleaved(
-            &self.encoded_f64[..output_samples],
+            samples_to_encode,
             self.plan.output_format.encoding,
             &mut output[..produced_bytes],
             self.dither,
@@ -354,7 +476,7 @@ impl PcmProcessingPipeline {
 
         Ok(PcmPipelineOutput {
             consumed_input_frames: input_frames,
-            produced_output_frames: output_samples / channels,
+            produced_output_frames: samples_to_encode_len / channels,
             produced_output_bytes: produced_bytes,
             clipped_samples: report.clipped_samples,
             finished: self.finished,
@@ -428,6 +550,40 @@ mod tests {
             PlaybackMode::Custom => FormatRequest::custom(target),
         };
         plan_output(source, &caps, request).unwrap()
+    }
+
+    #[test]
+    fn true_peak_pipeline_buffers_lookahead_and_drains_in_bounded_chunks() {
+        use crate::dsp::DspSettings;
+
+        let source = fmt(48_000, SampleEncoding::PcmS16Le);
+        let plan = plan(source, source, PlaybackMode::Adaptive);
+        let settings = DspSettings {
+            enabled: true,
+            limiter_enabled: true,
+            ..DspSettings::default()
+        };
+        let mut pipeline =
+            PcmProcessingPipeline::new_with_dsp(plan, 64, PcmDither::None, 1, Some(settings))
+                .unwrap();
+        let input = vec![0u8; 16 * source.bytes_per_frame().unwrap()];
+        let mut first_output = vec![0u8; 4 * source.bytes_per_frame().unwrap()];
+        let first = pipeline.process(&input, &mut first_output, true).unwrap();
+        assert_eq!(first.consumed_input_frames, 16);
+        assert_eq!(first.produced_output_frames, 0);
+        assert!(!first.finished);
+
+        let mut final_output = vec![0u8; 12 * source.bytes_per_frame().unwrap()];
+        let final_chunk = pipeline.process(&[], &mut final_output, true).unwrap();
+        assert_eq!(final_chunk.produced_output_frames, 12);
+        assert_eq!(final_chunk.produced_output_bytes, final_output.len());
+        assert!(!final_chunk.finished);
+
+        let mut last_output = vec![0u8; 4 * source.bytes_per_frame().unwrap()];
+        let last_chunk = pipeline.process(&[], &mut last_output, true).unwrap();
+        assert_eq!(last_chunk.produced_output_frames, 4);
+        assert!(last_chunk.finished);
+        assert!(pipeline.is_finished());
     }
 
     #[test]
@@ -566,5 +722,43 @@ mod tests {
         let target = fmt(48_000, SampleEncoding::PcmS16Le);
         let plan = plan(source, target, PlaybackMode::Adaptive);
         assert!(PcmProcessingPipeline::new(plan, 8, PcmDither::Tpdf, 0).is_ok());
+    }
+    #[test]
+    fn dsp_is_applied_only_when_explicitly_enabled_on_processed_plan() {
+        use crate::dsp::{DspSettings, EqBand, FilterKind};
+        let source = fmt(48_000, SampleEncoding::PcmS16Le);
+        let plan = plan(source, source, PlaybackMode::Adaptive);
+        let mut settings = DspSettings {
+            enabled: true,
+            ..DspSettings::default()
+        };
+        settings.bands[5] = EqBand {
+            frequency_hz: 1_000.0,
+            gain_db: 6.0,
+            q: 1.0,
+            kind: FilterKind::Peaking,
+        };
+        let mut pipeline =
+            PcmProcessingPipeline::new_with_dsp(plan, 8, PcmDither::None, 1, Some(settings))
+                .unwrap();
+        let input = [0x00, 0x20, 0x00, 0x20];
+        let mut output = [0u8; 4];
+        pipeline.process(&input, &mut output, true).unwrap();
+        assert_ne!(output, input);
+    }
+
+    #[test]
+    fn raw_plan_rejects_enabled_dsp() {
+        use crate::dsp::DspSettings;
+        let source = fmt(48_000, SampleEncoding::PcmS16Le);
+        let plan = plan(source, source, PlaybackMode::Raw);
+        let settings = DspSettings {
+            enabled: true,
+            ..DspSettings::default()
+        };
+        assert!(matches!(
+            PcmProcessingPipeline::new_with_dsp(plan, 8, PcmDither::None, 1, Some(settings),),
+            Err(PcmPipelineError::InvalidPlan(_))
+        ));
     }
 }
