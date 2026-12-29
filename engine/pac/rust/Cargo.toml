@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.85"
 authors = ["Augztn"]
 license = "GPL-3.0-only"
-description = "Native PCM contracts, bounded SPSC queue and output lifecycle for PocketLink Audio Core"
+description = "Reusable native audio engine with decoding, PCM processing, DSP and output-session contracts"
 
 [lib]
 crate-type = ["rlib", "cdylib"]
@@ -14,7 +14,7 @@ crate-type = ["rlib", "cdylib"]
 rtrb = "0.4.1"
 symphonia = { version = "=0.6.1", default-features = false, features = ["all"] }
 symphonia-opus = "=0.1.1"
-jni = "0.21.1"
+jni = "=0.22.5"
 dst-decoder = "=0.1.2"
 wavpack = { version = "=0.4.0", path = "vendor/wavpack" }
 ape-decoder = "=0.3.2"

@@ -14,7 +14,7 @@ use symphonia::core::common::Tier;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::{MetadataOptions, StandardTag, Tag};
 use symphonia::core::units::{Time, TimeBase, Timestamp};
 use symphonia_opus::OpusDecoder;
 
@@ -27,6 +27,7 @@ pub struct SymphoniaPcmReader {
     pcm_format: PcmFormat,
     expected_channels: Channels,
     total_frames: Option<u64>,
+    replay_gain_db: Option<f64>,
     time_base: TimeBase,
     start_ts: Timestamp,
     position_frames: u64,
@@ -35,6 +36,65 @@ pub struct SymphoniaPcmReader {
     max_packet_frames: usize,
     pending_offset: usize,
     ended: bool,
+}
+
+/// Parse ReplayGain dB values while rejecting malformed or implausible tags.
+pub(crate) fn parse_replay_gain_db(value: &str) -> Option<f64> {
+    crate::replay_gain::parse_replay_gain_db(value)
+}
+
+fn replay_gain_from_tag(tag: &Tag) -> Option<(bool, bool, f64)> {
+    let key = tag.raw.key.trim().to_ascii_lowercase();
+    let (is_track, is_peak) = match &tag.std {
+        Some(StandardTag::ReplayGainTrackGain(_)) => (true, false),
+        Some(StandardTag::ReplayGainAlbumGain(_)) => (false, false),
+        _ => match key.as_str() {
+            "replaygain_track_gain" | "replay_gain_track_gain" => (true, false),
+            "replaygain_album_gain" | "replay_gain_album_gain" => (false, false),
+            "replaygain_track_peak" | "replay_gain_track_peak" => (true, true),
+            "replaygain_album_peak" | "replay_gain_album_peak" => (false, true),
+            _ => return None,
+        },
+    };
+    let value = match &tag.std {
+        Some(StandardTag::ReplayGainTrackGain(value)) if !is_peak => value.to_string(),
+        Some(StandardTag::ReplayGainAlbumGain(value)) if !is_peak => value.to_string(),
+        _ => tag.raw.value.to_string(),
+    };
+    let parsed = if is_peak {
+        crate::replay_gain::parse_replay_gain_peak(&value)
+    } else {
+        parse_replay_gain_db(&value)
+    }?;
+    Some((is_track, is_peak, parsed))
+}
+
+fn replay_gain_from_revision(revision: &symphonia::core::meta::MetadataRevision) -> Option<f64> {
+    let tags = revision.media.tags.iter().chain(
+        revision
+            .per_track
+            .iter()
+            .flat_map(|track| track.metadata.tags.iter()),
+    );
+    let (mut track_gain, mut album_gain, mut track_peak, mut album_peak) = (None, None, None, None);
+    for tag in tags {
+        if let Some((is_track, is_peak, value)) = replay_gain_from_tag(tag) {
+            let target = match (is_track, is_peak) {
+                (true, false) => &mut track_gain,
+                (false, false) => &mut album_gain,
+                (true, true) => &mut track_peak,
+                (false, true) => &mut album_peak,
+            };
+            if target.is_none() {
+                *target = Some(value);
+            }
+        }
+    }
+    if let Some(gain) = track_gain {
+        Some(crate::replay_gain::cap_replay_gain_db(gain, track_peak))
+    } else {
+        album_gain.map(|gain| crate::replay_gain::cap_replay_gain_db(gain, album_peak))
+    }
 }
 
 fn channel_layout_for(channels: &Channels) -> Result<ChannelLayout, String> {
@@ -77,7 +137,7 @@ fn channel_layout_for(channels: &Channels) -> Result<ChannelLayout, String> {
 impl SymphoniaPcmReader {
     pub fn open<R: MediaSource + 'static>(source: R) -> Result<Self, String> {
         let stream = MediaSourceStream::new(Box::new(source), Default::default());
-        let format_reader = symphonia::default::get_probe()
+        let mut format_reader = symphonia::default::get_probe()
             .probe(
                 &Hint::new(),
                 stream,
@@ -85,6 +145,11 @@ impl SymphoniaPcmReader {
                 MetadataOptions::default(),
             )
             .map_err(|error| format!("container probe failed: {error}"))?;
+
+        let replay_gain_db = format_reader
+            .metadata()
+            .current()
+            .and_then(replay_gain_from_revision);
 
         let track = format_reader
             .default_track(TrackType::Audio)
@@ -152,6 +217,7 @@ impl SymphoniaPcmReader {
             pcm_format,
             expected_channels,
             total_frames,
+            replay_gain_db,
             time_base,
             start_ts,
             position_frames: 0,
@@ -210,6 +276,11 @@ impl SymphoniaPcmReader {
                 return Ok(true);
             }
         }
+    }
+
+    /// Track gain takes precedence over album gain when both are tagged.
+    pub fn replay_gain_db(&self) -> Option<f64> {
+        self.replay_gain_db
     }
 
     fn frame_from_timestamp(&self, timestamp: Timestamp) -> Result<u64, PcmSourceError> {
@@ -456,5 +527,60 @@ mod channel_layout_tests {
     #[test]
     fn rejects_discrete_channel_layouts() {
         assert!(channel_layout_for(&Channels::Discrete(6)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod replay_gain_tests {
+    use super::*;
+
+    #[test]
+    fn parses_replay_gain_values_with_or_without_unit() {
+        assert_eq!(parse_replay_gain_db("-7.25 dB"), Some(-7.25));
+        assert_eq!(parse_replay_gain_db(" 1.5db "), Some(1.5));
+        assert_eq!(parse_replay_gain_db("0.0"), Some(0.0));
+    }
+
+    #[test]
+    fn rejects_invalid_or_out_of_range_replay_gain_values() {
+        assert_eq!(parse_replay_gain_db("not a number"), None);
+        assert_eq!(parse_replay_gain_db("NaN"), None);
+        assert_eq!(parse_replay_gain_db("inf"), None);
+        assert_eq!(parse_replay_gain_db("12.01 dB"), None);
+        assert_eq!(parse_replay_gain_db("-60.1 dB"), None);
+    }
+
+    #[test]
+    fn prefers_track_gain_to_album_gain() {
+        let mut revision =
+            symphonia::core::meta::MetadataBuilder::new(symphonia::core::meta::MetadataInfo {
+                metadata: symphonia::core::meta::METADATA_ID_NULL,
+                short_name: "test",
+                long_name: "test",
+            });
+        revision.add_tag(Tag::new_std(
+            symphonia::core::meta::RawTag::new("REPLAYGAIN_ALBUM_GAIN", "-4.0 dB"),
+            StandardTag::ReplayGainAlbumGain(std::sync::Arc::new("-4.0 dB".to_string())),
+        ));
+        revision.add_tag(Tag::new_std(
+            symphonia::core::meta::RawTag::new("REPLAYGAIN_TRACK_GAIN", "-8.0 dB"),
+            StandardTag::ReplayGainTrackGain(std::sync::Arc::new("-8.0 dB".to_string())),
+        ));
+        assert_eq!(replay_gain_from_revision(&revision.build()), Some(-8.0));
+    }
+
+    #[test]
+    fn falls_back_to_album_gain_when_track_gain_is_missing() {
+        let mut revision =
+            symphonia::core::meta::MetadataBuilder::new(symphonia::core::meta::MetadataInfo {
+                metadata: symphonia::core::meta::METADATA_ID_NULL,
+                short_name: "test",
+                long_name: "test",
+            });
+        revision.add_tag(Tag::new_std(
+            symphonia::core::meta::RawTag::new("REPLAYGAIN_ALBUM_GAIN", "-4.0 dB"),
+            StandardTag::ReplayGainAlbumGain(std::sync::Arc::new("-4.0 dB".to_string())),
+        ));
+        assert_eq!(replay_gain_from_revision(&revision.build()), Some(-4.0));
     }
 }

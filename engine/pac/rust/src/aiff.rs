@@ -53,6 +53,7 @@ pub struct AiffPcmSource<'a> {
     format: PcmFormat,
     data: &'a [u8],
     frames: u64,
+    replay_gain_db: Option<f64>,
 }
 impl<'a> AiffPcmSource<'a> {
     pub fn parse(file: &'a [u8]) -> Result<Self, AiffError> {
@@ -73,6 +74,7 @@ impl<'a> AiffPcmSource<'a> {
         let mut cursor = 12usize;
         let mut common = None;
         let mut sound = None;
+        let mut replay_gain_db = None;
         while cursor < end {
             if end - cursor < 8 {
                 return Err(AiffError::Truncated("chunk header"));
@@ -114,6 +116,9 @@ impl<'a> AiffPcmSource<'a> {
                     let format = PcmFormat::new(rate, layout, encoding)
                         .map_err(AiffError::InvalidPcmFormat)?;
                     common = Some((format, frames));
+                }
+                b"ID3 " | b"id3 " if replay_gain_db.is_none() => {
+                    replay_gain_db = crate::replay_gain::replay_gain_from_id3(&file[start..finish]);
                 }
                 b"SSND" => {
                     if sound.is_some() {
@@ -163,6 +168,7 @@ impl<'a> AiffPcmSource<'a> {
             format,
             data,
             frames: declared_frames,
+            replay_gain_db,
         })
     }
     pub const fn format(&self) -> PcmFormat {
@@ -170,6 +176,10 @@ impl<'a> AiffPcmSource<'a> {
     }
     pub const fn frame_count(&self) -> u64 {
         self.frames
+    }
+
+    pub const fn replay_gain_db(&self) -> Option<f64> {
+        self.replay_gain_db
     }
     pub fn into_reader(self) -> AiffPcmReader<'a> {
         AiffPcmReader {
@@ -184,6 +194,12 @@ pub struct AiffPcmReader<'a> {
     source: AiffPcmSource<'a>,
     position: u64,
 }
+impl AiffPcmReader<'_> {
+    pub const fn replay_gain_db(&self) -> Option<f64> {
+        self.source.replay_gain_db()
+    }
+}
+
 impl PcmSource for AiffPcmReader<'_> {
     fn format(&self) -> PcmFormat {
         self.source.format
@@ -315,6 +331,48 @@ mod tests {
         v.extend_from_slice(&[0x12, 0x34]);
         v
     }
+    #[test]
+    fn extracts_track_replay_gain_from_id3_chunk() {
+        let mut frame_payload = vec![3];
+        frame_payload.extend_from_slice(b"REPLAYGAIN_TRACK_GAIN");
+        frame_payload.push(0);
+        frame_payload.extend_from_slice(b"-5 dB");
+        let frame_size = frame_payload.len();
+        let mut id3 = b"ID3".to_vec();
+        id3.extend_from_slice(&[4, 0, 0]);
+        let tag_size = frame_size + 10;
+        id3.extend_from_slice(&[
+            ((tag_size >> 21) & 0x7f) as u8,
+            ((tag_size >> 14) & 0x7f) as u8,
+            ((tag_size >> 7) & 0x7f) as u8,
+            (tag_size & 0x7f) as u8,
+        ]);
+        id3.extend_from_slice(b"TXXX");
+        id3.extend_from_slice(&[
+            ((frame_size >> 21) & 0x7f) as u8,
+            ((frame_size >> 14) & 0x7f) as u8,
+            ((frame_size >> 7) & 0x7f) as u8,
+            (frame_size & 0x7f) as u8,
+            0,
+            0,
+        ]);
+        id3.extend_from_slice(&frame_payload);
+
+        let mut bytes = fixture();
+        let mut chunk = b"ID3 ".to_vec();
+        chunk.extend_from_slice(&(id3.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(&id3);
+        if id3.len() % 2 == 1 {
+            chunk.push(0);
+        }
+        bytes.splice(12..12, chunk);
+        let form_size = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&form_size.to_be_bytes());
+
+        let reader = AiffPcmSource::parse(&bytes).unwrap().into_reader();
+        assert_eq!(reader.replay_gain_db(), Some(-5.0));
+    }
+
     #[test]
     fn parses_and_converts_big_endian_pcm_to_little_endian() {
         let bytes = fixture();
