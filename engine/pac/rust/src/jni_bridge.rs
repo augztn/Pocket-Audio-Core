@@ -155,6 +155,16 @@ enum DecoderSource {
     Ape(Box<ApePcmSource<Box<dyn ReadSeek>>>),
 }
 
+impl DecoderSource {
+    fn replay_gain_db(&self) -> Option<f64> {
+        match self {
+            Self::Pcm(source) => source.replay_gain_db(),
+            Self::Wavpack(source) => source.replay_gain_db(),
+            Self::Dsd(_) | Self::Dop(_) | Self::Ape(_) => None,
+        }
+    }
+}
+
 struct DsdPcmDecoder {
     reader: Box<dyn DsdPcmReaderSource>,
     format: PcmFormat,
