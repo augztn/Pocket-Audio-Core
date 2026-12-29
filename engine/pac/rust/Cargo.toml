@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.85"
 authors = ["Augztn"]
 license = "GPL-3.0-only"
-description = "Native PCM contracts, bounded SPSC queue and output lifecycle for PocketLink Audio Core"
+description = "Reusable native audio engine with decoding, PCM processing, DSP and output-session contracts"
 
 [lib]
 crate-type = ["rlib", "cdylib"]
